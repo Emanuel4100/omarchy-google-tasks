@@ -1,10 +1,11 @@
 # Google Tasks for Omarchy (`emanuel.gtasks`)
 
-An Omarchy bar widget for [Google Tasks](https://tasks.google.com/). The icon shows how
-many tasks are open. The panel lets you add tasks, check them off, reopen them,
-rename them, delete them, and switch between lists. Changes sync to Google
-right away and show up in the Google Tasks app on your phone. The panel is
-available in English and Hebrew.
+An Omarchy bar widget for [Google Tasks](https://tasks.google.com/). A badge on the
+icon shows how many tasks are ongoing, colored by the most urgent priority
+among them. The panel has **Backlog**, **Ongoing** and **Completed** tabs,
+search, color-coded priorities, and descriptions. You can add, check off, reopen,
+edit, park, and delete tasks there. Changes sync to Google right away and show
+up in the Google Tasks app on your phone.
 
 Everything goes through `gtasks`, a small Python CLI included here that uses
 only the standard library. It also works on its own in a terminal.
@@ -66,6 +67,24 @@ sign-in token is stored in `~/.local/state/gtasks/token.json` (mode 0600).
 Don't sync or commit either file. `gtasks logout` revokes the token. See
 [PRIVACY.md](PRIVACY.md) for what the plugin accesses.
 
+## How it maps to Google Tasks
+
+- **Ongoing** is your task list (the one picked with `gtasks use`, else your
+  first list). **Backlog** is a Google list titled `Backlog`. It is created the
+  first time you add a task to the backlog or park one there. Parking (pause)
+  and starting (play) move a task between the two lists, so the split shows
+  up on your phone as two lists. **Completed** shows the finished tasks of
+  both lists, newest first.
+- **Priorities** (Critical, High, Medium, Low) are stored as the first line of
+  the task's notes: `!critical`, `!high` or `!low`. Medium is the default and
+  writes no tag, so tasks made on your phone are Medium. The panel hides the
+  tag and shows the rest of the notes as the description. To set a priority
+  from your phone, type the tag as the first line of the notes.
+- **Clear completed** deletes the finished tasks of both lists from Google,
+  not only the ones loaded in the panel. It asks once before it deletes.
+  (Google's own "clear" only hides finished tasks, and the panel shows hidden
+  ones, because Google's phone apps hide a task as soon as it is checked off.)
+
 ## Using the widget
 
 | Action | Effect |
@@ -78,15 +97,24 @@ In the panel:
 
 | Key | Effect |
 | --- | --- |
-| `a` / `i` / `o` / `/` | Add a task (Enter saves, Esc leaves the field) |
-| `j` / `k` / arrows | Move between tasks |
-| Space / Enter | Check off or reopen the selected task |
-| `e` | Rename the selected task (Enter saves, Esc cancels) |
+| `n` (or `a` / `i` / `o`) | Add a task to the tab you are on (Ongoing when on Completed) |
+| `/` | Search titles, descriptions and priority names |
+| `h` / `l` / Left / Right | Backlog, Ongoing, Completed |
+| `j` / `k` / Up / Down | Move between tasks |
+| Space | Check off or reopen the selected task |
+| Enter | Show or hide its description |
+| `e` | Edit title, description and priority (Enter saves, Esc cancels) |
+| `p` | Park in the backlog, or start a backlog task |
+| `1` – `4` | Set the priority: Critical, High, Medium, Low |
 | `x` twice | Delete the selected task |
-| `h` / `l` | Previous or next list |
-| `c` | Show or hide completed tasks |
+| `Shift+C` twice | Delete all completed tasks (on the Completed tab) |
+| `Shift+H` / `Shift+L` | Previous or next list, when you have more than one besides Backlog |
 | `r` | Refresh |
-| Esc | Close |
+| Esc | Leave a field, then close |
+
+In the add field, Tab moves to the description, and Shift+Enter starts a new
+line in it. Click a task to show its description. Hover over it for the
+expand, park or start, edit, and delete buttons. Click the circle to check it off.
 
 The letter keys also work while a non-Latin keyboard layout (Hebrew, Russian,
 …) is active: they are read by their position on a US keyboard.
@@ -98,28 +126,21 @@ panel ready to add a task, or closes it when it is already open. The
 Settings (`omarchy bar set emanuel.gtasks <key> <value>`): `showCount`
 (default `true`) and `refreshMinutes` (default `5`).
 
-## Language
-
-The panel follows the system language (`LANG`) when it is one the plugin
-knows, and falls back to English. The language button in the panel header
-cycles System → English → עברית. Hebrew switches the panel to right-to-left.
-The choice is saved in `~/.config/gtasks/settings.json`
-(`{"language": "system" | "en" | "he"}`), not in `shell.json`.
-
-To add a language, copy the `en` block in `i18n.js`, translate it, and add
-the language code to `names` and `locales` at the top of that file.
-
 ## CLI
 
 ```text
-gtasks show [--all]                      tasks in the current list
-gtasks add Buy milk --due 2026-10-20     add a task
+gtasks show [--all]                      tasks in the current list and the backlog
+gtasks add Buy milk --priority high      add a task (--notes, --due 2026-10-20,
+                                         --backlog to add it to the backlog)
 gtasks done|undo|delete TASK_ID          change a task (ids are shown by `show`)
-gtasks edit TASK_ID --title "New title"  rename a task; --notes and --due
-                                         change those ("" clears them)
+gtasks edit TASK_ID --title "New title"  rename a task; --notes, --priority and
+                                         --due change those ("" clears them)
+gtasks move TASK_ID --to backlog|main    park a task, or bring it back
+gtasks clear                             delete the completed tasks of the
+                                         current list and the backlog
 gtasks lists / gtasks use Work           list task lists / pick the default
 gtasks --json snapshot                   the JSON the widget renders
 ```
 
-Not supported yet in the panel: notes, due dates (use `gtasks edit`), and
-reordering. Use the browser button in the panel for those.
+Not supported yet in the panel: setting due dates (use `gtasks edit --due`)
+and reordering. Use the browser button in the panel for those.

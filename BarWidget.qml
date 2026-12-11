@@ -3,17 +3,24 @@ import QtQuick.Controls
 import Quickshell
 import Quickshell.Io
 import qs.Commons
+import qs.Commons as Commons
 import qs.Ui
 import "i18n.js" as I18n
+import "tasks.js" as Tasks
 
-// Google Tasks in the bar: open-task count on the icon, a panel to add, check
-// off, reopen, edit and delete tasks.
+// Google Tasks in the bar: the open-task count on the icon, and a panel with
+// Backlog / Ongoing / Completed tabs, search, priorities, descriptions, and
+// add, check off, edit, park and delete.
 //
 // All Google traffic goes through the bundled `gtasks` CLI (stdlib Python, one
-// JSON object per run). `snapshot` fetches the lists and the current list's
-// tasks; mutations run one at a time through `actionQueue` and update the UI
-// optimistically, then a fresh snapshot reconciles. A snapshot that started
-// before a mutation is discarded, so it can never undo an optimistic change.
+// JSON object per run). `snapshot` fetches the current list, and the list
+// titled "Backlog" for the Backlog tab. Mutations run one at a time through
+// `actionQueue` and update the UI optimistically, then a fresh snapshot
+// reconciles. A snapshot that started before a mutation is discarded, so it
+// can never undo an optimistic change.
+//
+// Priorities are a "!high"-style first line in the task's notes (the CLI
+// splits them out as `priority` and `description`), so they sync to Google.
 Panel {
   id: root
   moduleName: "emanuel.gtasks"
@@ -21,83 +28,72 @@ Panel {
   manageIpc: false
 
   readonly property string helperPath: String(Qt.resolvedUrl("gtasks")).replace(/^file:\/\//, "")
-  readonly property string tokenPath: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/gtasks/token.json"
-  // The plugin's own settings (language), kept out of shell.json so picking a
-  // language from the panel doesn't rewrite the shell config.
-  readonly property string settingsDir: (Quickshell.env("XDG_CONFIG_HOME") || Quickshell.env("HOME") + "/.config") + "/gtasks"
+  readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state") + "/gtasks"
+  readonly property string tokenPath: root.stateDir + "/token.json"
 
   // `omarchy bar set` stores plain strings, so "false" must count as false too.
   readonly property bool showCount: String(root.setting("showCount", true)) !== "false"
   readonly property int refreshMinutes: Math.max(1, Math.min(120, Math.round(Number(root.setting("refreshMinutes", 5)) || 5)))
 
   readonly property string iconGlyph: String.fromCodePoint(0xf0756)
-  readonly property string openGlyph: String.fromCodePoint(0xf0131)
-  readonly property string doneGlyph: String.fromCodePoint(0xf0135)
+  readonly property string checkGlyph: String.fromCodePoint(0xf012c)
   readonly property string trashGlyph: String.fromCodePoint(0xf0a7a)
   readonly property string refreshGlyph: String.fromCodePoint(0xf0450)
   readonly property string webGlyph: String.fromCodePoint(0xf03cc)
   readonly property string prevGlyph: String.fromCodePoint(0xf0141)
   readonly property string nextGlyph: String.fromCodePoint(0xf0142)
   readonly property string editGlyph: String.fromCodePoint(0xf03eb)
-  readonly property string languageGlyph: String.fromCodePoint(0xf05ca)
+  readonly property string expandGlyph: String.fromCodePoint(0xf0140)
+  readonly property string collapseGlyph: String.fromCodePoint(0xf0143)
+  readonly property string startGlyph: String.fromCodePoint(0xf040a)
+  readonly property string parkGlyph: String.fromCodePoint(0xf03e4)
 
-  readonly property color foreground: bar ? bar.foreground : Color.foreground
-  readonly property color urgent: bar ? bar.urgent : Color.urgent
+  readonly property color foreground: bar ? bar.foreground : Commons.Color.foreground
+  readonly property color urgent: bar ? bar.urgent : Commons.Color.urgent
   readonly property color dim: Qt.darker(foreground, 1.55)
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
-  // ------------------------------------------------------------- language
+  // The panel's content, so a test harness can render it outside the shell.
+  property alias panelContent: keyCatcher
 
-  // "system" or a language code from i18n.js; saved in settings.json.
-  property string languagePref: "system"
-  property var savedSettings: ({})
-  readonly property string systemLang: {
-    var code = Qt.locale().name.slice(0, 2)
-    if (code === "iw") code = "he"
-    return I18n.has(code) ? code : "en"
-  }
-  readonly property string lang: root.languagePref === "system" ? root.systemLang : root.languagePref
-  readonly property bool rtl: I18n.isRtl(root.lang)
-  readonly property var dateLocale: root.lang === root.systemLang ? Qt.locale() : Qt.locale(I18n.locale(root.lang))
-  readonly property var languageChoices: ["system"].concat(I18n.languages())
+  // ------------------------------------------------------------- strings
+
+  readonly property var dateLocale: Qt.locale("en_US")
 
   function tr(key) {
-    return I18n.tr(root.lang, key, Array.prototype.slice.call(arguments, 1))
+    return I18n.tr(key, Array.prototype.slice.call(arguments, 1))
   }
 
-  function languageLabel(pref) {
-    return pref === "system" ? root.tr("languageSystem", I18n.names[root.systemLang]) : I18n.names[pref]
+  // ------------------------------------------------------------- priorities
+
+  // Theme red / orange / yellow / blue, re-read when the theme changes.
+  property var priorityColors: Tasks.themeColors("")
+  readonly property string themeStamp: String(Commons.Color.background) + String(Commons.Color.foreground) + String(Commons.Color.accent) + String(Commons.Color.urgent)
+  onThemeStampChanged: themeColorsFile.reload()
+
+  readonly property var priorityLabels: ({
+    critical: root.tr("priorityCritical"),
+    high: root.tr("priorityHigh"),
+    medium: root.tr("priorityMedium"),
+    low: root.tr("priorityLow")
+  })
+
+  function priorityColor(p) {
+    return root.priorityColors[Tasks.normalizePriority(p)]
   }
 
-  function cycleLanguage() {
-    var i = root.languageChoices.indexOf(root.languagePref)
-    root.setLanguage(root.languageChoices[(i + 1) % root.languageChoices.length])
-  }
-
-  function setLanguage(pref) {
-    root.languagePref = pref
-    root.savedSettings = Object.assign({}, root.savedSettings, { language: pref })
-    settingsDirProc.pendingText = JSON.stringify(root.savedSettings, null, 2) + "\n"
-    settingsDirProc.running = true
-  }
-
-  function loadSettings(raw) {
-    var data = null
-    try {
-      data = JSON.parse(String(raw || ""))
-    } catch (e) {
-    }
-    if (!data || typeof data !== "object") data = {}
-    root.savedSettings = data
-    var pref = String(data.language || "system")
-    root.languagePref = pref === "system" || I18n.has(pref) ? pref : "system"
+  function priorityLabel(p) {
+    return root.priorityLabels[Tasks.normalizePriority(p)]
   }
 
   // ------------------------------------------------------------- state
 
   property var lists: []
   property var currentList: null
+  property var backlogList: null
   property var openTasks: []
+  property var backlogTasks: []
+  // Completed tasks of both lists; completedCount counts past the ones loaded.
   property var completedTasks: []
   property int completedCount: 0
   property int fetchedAt: 0
@@ -110,57 +106,78 @@ Panel {
   // reconciling snapshot right after would clear that before anyone read it.
   property string actionError: ""
   property bool awaitingAuth: false
-  property bool showCompleted: false
   // Unix time Google will end the sign-in, when it said so (0 = no limit
   // known). Set means the OAuth app is most likely still in "Testing".
   property int refreshExpiresAt: 0
+
+  // "backlog" | "ongoing" | "complete"; remembered in $XDG_STATE_HOME/gtasks/panel.json.
+  property string activeTab: "ongoing"
+  property string query: ""
+  property string draftPriority: "medium"
 
   // Keyboard/mouse cursor over `rows`; -1 = none. `armedDelete` holds the id
   // of a task whose trash button was pressed once (press again to delete).
   property int cursor: -1
   property string armedDelete: ""
+  property bool armedClear: false
   property var pendingIds: ({})
   property int tempSeq: 0
-  // Task whose title is being edited in its row, and the text typed so far.
+  property var expandedIds: ({})
+  // The task being edited in its row, and the drafts typed so far.
   property string editingId: ""
-  property string editDraft: ""
-  // Rows playing their exit animation, id -> "done" | "undo" | "delete". The
-  // arrays change only once the animation has finished (see setDone).
+  property string editTitle: ""
+  property string editNotes: ""
+  property string editPriority: "medium"
+  // Rows playing their exit animation, id -> "done" | "undo" | "delete" |
+  // "move". The arrays change only once the animation has finished.
   property var leaving: ({})
 
   readonly property bool signedOut: root.errorCode === "auth_required" || root.errorCode === "auth_expired"
     || root.errorCode === "setup_required"
+  readonly property bool ready: root.loadedOnce && !root.signedOut
   readonly property int openCount: root.openTasks.length
+  readonly property string highestOngoing: Tasks.highest(root.openTasks)
+  readonly property color badgeColor: root.highestOngoing !== "" ? root.priorityColor(root.highestOngoing) : Commons.Color.accent
+  readonly property string backlogId: root.backlogList ? root.backlogList.id : ""
+
+  readonly property var ongoingView: Tasks.filter(Tasks.sortOpen(root.openTasks), root.query, root.priorityLabels)
+  readonly property var backlogView: Tasks.filter(Tasks.sortOpen(root.backlogTasks), root.query, root.priorityLabels)
+  readonly property var completeView: Tasks.filter(Tasks.sortDone(root.completedTasks), root.query, root.priorityLabels)
+  readonly property var tabTasks: root.activeTab === "backlog" ? root.backlogView
+    : root.activeTab === "complete" ? root.completeView : root.ongoingView
 
   // `key` lets the ScriptModel keep a row's delegate across updates, so an
   // exit animation isn't cut short when another row changes.
-  readonly property var rows: {
-    var out = []
-    for (var i = 0; i < root.openTasks.length; i++)
-      out.push({ key: root.openTasks[i].id, kind: "task", task: root.openTasks[i] })
-    if (root.completedCount > 0) {
-      out.push({ key: "completedHeader", kind: "completedHeader" })
-      if (root.showCompleted)
-        for (var j = 0; j < root.completedTasks.length; j++)
-          out.push({ key: root.completedTasks[j].id, kind: "task", task: root.completedTasks[j] })
-    }
-    return out
+  readonly property var rows: root.tabTasks.map(function(t) { return { key: t.id, task: t } })
+
+  function tabCount(tab) {
+    if (tab === "backlog") return root.backlogView.length
+    if (tab === "complete") return root.query === "" ? root.completedCount : root.completeView.length
+    return root.ongoingView.length
   }
+
+  function tabLabel(tab) {
+    return tab === "backlog" ? root.tr("tabBacklog") : tab === "complete" ? root.tr("tabCompleted") : root.tr("tabOngoing")
+  }
+
+  // Where a new task goes: the Backlog tab adds to the backlog, the others
+  // to the current list.
+  readonly property string addTab: root.activeTab === "backlog" ? "backlog" : "ongoing"
 
   // ------------------------------------------------------------- text
-
-  function widgetText() {
-    if (!root.showCount || !root.loadedOnce || root.signedOut || root.openCount === 0) return root.iconGlyph
-    return root.iconGlyph + " " + root.openCount
-  }
 
   function tooltip() {
     if (root.errorCode === "setup_required") return root.tr("tooltipSetup")
     if (root.errorCode === "auth_required") return root.tr("tooltipSignedOut")
     if (root.errorCode === "auth_expired") return root.tr("tooltipExpired")
     if (!root.loadedOnce) return root.loading ? root.tr("tooltipLoading") : root.tr("appName")
-    var listName = root.currentList ? root.currentList.title : root.tr("defaultList")
-    var text = root.tr("tooltipCount", root.openCount, listName)
+    // The list's name is Google's (in the account's language); it is only
+    // worth showing when there are lists to tell apart.
+    var text = root.lists.length > 1 && root.currentList
+      ? root.tr("tooltipCount", root.openCount, root.currentList.title)
+      : root.tr("tooltipOpen", root.openCount)
+    if (root.highestOngoing === "critical" || root.highestOngoing === "high")
+      text += " · " + root.priorityLabel(root.highestOngoing)
     if (root.errorText !== "") text += root.tr("tooltipFailed")
     return text
   }
@@ -172,12 +189,18 @@ Panel {
     return root.tr("hoursAgo", Math.round(age / 3600))
   }
 
-  function heroMeta() {
+  function headerMeta() {
     if (root.signedOut) return root.tr("notConnected")
     if (!root.loadedOnce) return root.loading ? root.tr("loading") : ""
-    var parts = [root.tr("openCount", root.openCount)]
-    parts.push(root.loading ? root.tr("syncing") : root.tr("updated", root.ageText()))
-    return parts.join(" · ")
+    var status = root.loading ? root.tr("syncing") : root.tr("updated", root.ageText())
+    return root.lists.length > 1 && root.currentList ? root.currentList.title + " · " + status : status
+  }
+
+  function emptyText() {
+    if (Tasks.trim(root.query) !== "") return root.tr("noMatch", Tasks.trim(root.query))
+    if (root.activeTab === "backlog") return root.tr("emptyBacklog")
+    if (root.activeTab === "complete") return root.tr("emptyCompleted")
+    return root.tr("emptyOngoing")
   }
 
   function dueInfo(task) {
@@ -191,12 +214,6 @@ Panel {
       : (days > 1 && days < 7) ? due.toLocaleDateString(root.dateLocale, "dddd")
       : due.toLocaleDateString(root.dateLocale, due.getFullYear() === today.getFullYear() ? "ddd d MMM" : "d MMM yyyy")
     return { label: label, overdue: days < 0 && !task.completed }
-  }
-
-  function firstLine(text) {
-    var s = String(text || "").trim()
-    var nl = s.indexOf("\n")
-    return nl >= 0 ? s.slice(0, nl) : s
   }
 
   // ------------------------------------------------------------- helper runs
@@ -229,8 +246,8 @@ Panel {
     // A deferred `use` (list switch) also saves the choice; a plain refresh
     // arriving behind it must not drop that.
     if (!(root.snapshotWanted && root.snapshotArgs[0] === "use" && args[0] !== "use")) root.snapshotArgs = args
-    // Also wait while a title is being edited: a fresh list could drop the
-    // row under the field. endEdit() runs it.
+    // Also wait while a task is being edited: a fresh list could drop the
+    // row under the fields. endEdit() runs it.
     if (snapshotProc.running || root.actionRunning || root.actionQueue.length > 0 || root.editingId !== "") {
       root.snapshotWanted = true
       return
@@ -257,13 +274,16 @@ Panel {
       root.errorCode = String(data.code || "error")
       return
     }
+    var backlog = data.backlog && typeof data.backlog === "object" ? data.backlog : null
     root.errorText = ""
     root.errorCode = ""
     root.lists = data.lists || []
     root.currentList = data.list || null
+    root.backlogList = backlog ? backlog.list : null
     root.openTasks = data.open || []
-    root.completedTasks = data.completed || []
-    root.completedCount = Number(data.completedCount || 0)
+    root.backlogTasks = backlog ? (backlog.open || []) : []
+    root.completedTasks = (data.completed || []).concat(backlog ? (backlog.completed || []) : [])
+    root.completedCount = Number(data.completedCount || 0) + (backlog ? Number(backlog.completedCount || 0) : 0)
     root.refreshExpiresAt = Number(data.refreshExpiresAt || 0)
     root.fetchedAt = Number(data.fetched || 0)
     root.nowSec = Math.floor(Date.now() / 1000)
@@ -314,6 +334,10 @@ Panel {
     return root.currentList ? ["--list-id", root.currentList.id] : []
   }
 
+  function taskListArgs(task) {
+    return task.list ? ["--list-id", task.list] : root.listArgs()
+  }
+
   function setPending(id, on) {
     var p = Object.assign({}, root.pendingIds)
     if (on) p[id] = true
@@ -328,65 +352,99 @@ Panel {
     root.leaving = l
   }
 
-  // Busy rows ignore check/delete/edit until their change has gone through.
+  // Busy rows ignore check/delete/edit/move until their change has gone through.
   function busy(task) {
     return !task || !!root.pendingIds[task.id] || !!root.leaving[task.id] || task.id.indexOf("pending-") === 0
   }
 
-  function findTask(list, id) {
-    for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i]
+  function inBacklog(task) {
+    return root.backlogId !== "" && task.list === root.backlogId
+  }
+
+  function findAnywhere(id) {
+    var buckets = [root.openTasks, root.backlogTasks, root.completedTasks]
+    for (var b = 0; b < buckets.length; b++) {
+      var i = Tasks.findIndex(buckets[b], id)
+      if (i >= 0) return buckets[b][i]
+    }
     return null
   }
 
   function replaceTask(id, changes) {
-    function patch(t) { return t.id === id ? Object.assign({}, t, changes) : t }
-    root.openTasks = root.openTasks.map(patch)
-    root.completedTasks = root.completedTasks.map(patch)
+    root.openTasks = Tasks.patched(root.openTasks, id, changes)
+    root.backlogTasks = Tasks.patched(root.backlogTasks, id, changes)
+    root.completedTasks = Tasks.patched(root.completedTasks, id, changes)
+  }
+
+  // Puts an open task in the bucket its `list` says, at the top.
+  function placeOpen(task) {
+    root.openTasks = Tasks.without(root.openTasks, task.id)
+    root.backlogTasks = Tasks.without(root.backlogTasks, task.id)
+    if (root.inBacklog(task)) root.backlogTasks = [task].concat(root.backlogTasks)
+    else root.openTasks = [task].concat(root.openTasks)
   }
 
   // Runs fn after ms. The timer belongs to root, so the commit still happens
   // if the row that started the animation is gone by then.
   function after(ms, fn) {
-    delayTimer.createObject(root, { interval: ms, callback: fn, running: true })
+    if (ms <= 0) fn()
+    else delayTimer.createObject(root, { interval: ms, callback: fn, running: true })
   }
 
   // ------------------------------------------------------------- actions
 
-  function addTask(title) {
-    title = String(title || "").trim()
-    if (title === "" || !root.currentList) return
+  function addTask(title, notes, priority) {
+    title = Tasks.trim(title)
+    notes = Tasks.trim(notes)
+    priority = Tasks.normalizePriority(priority)
+    var toBacklog = root.addTab === "backlog"
+    if (title === "" || (!toBacklog && !root.currentList)) return
     var tempId = "pending-" + (++root.tempSeq)
-    var temp = { id: tempId, title: title, notes: "", due: "", completed: false, completedAt: "", parent: "", depth: 0 }
-    // Google puts new tasks at the top of the list.
-    root.openTasks = [temp].concat(root.openTasks)
+    var listId = toBacklog ? root.backlogId : root.currentList.id
+    var temp = { id: tempId, list: listId, title: title, notes: "", description: notes, priority: priority,
+                 due: "", completed: false, completedAt: "", parent: "", depth: 0 }
+    if (toBacklog) root.backlogTasks = [temp].concat(root.backlogTasks)
+    else root.openTasks = [temp].concat(root.openTasks)
+    root.activeTab = root.addTab
     root.setPending(tempId, true)
-    root.enqueue(["add", title].concat(root.listArgs()), function(data) {
+    // Options first and the title after "--", so a title or notes starting
+    // with "-" can't be read as an option.
+    var args = ["add", "--priority", priority]
+    if (notes !== "") args.push("--notes=" + notes)
+    if (toBacklog) args = args.concat(root.backlogId !== "" ? ["--list-id", root.backlogId] : ["--backlog"])
+    else args = args.concat(root.listArgs())
+    args = args.concat(["--", title])
+    root.enqueue(args, function(data) {
       root.setPending(tempId, false)
-      var tasks = root.openTasks.slice()
-      for (var i = 0; i < tasks.length; i++) {
-        if (tasks[i].id !== tempId) continue
-        if (data.ok && data.task) tasks[i] = data.task
-        else {
-          tasks.splice(i, 1)
-          if (addField.text === "") addField.text = title
+      if (data.ok && toBacklog && data.list) root.backlogList = data.list
+      var inOpen = Tasks.findIndex(root.openTasks, tempId) >= 0
+      if (data.ok && data.task) {
+        var made = Object.assign({}, data.task)
+        if (inOpen) root.openTasks = root.openTasks.map(function(t) { return t.id === tempId ? made : t })
+        else root.backlogTasks = root.backlogTasks.map(function(t) { return t.id === tempId ? made : t })
+      } else {
+        root.openTasks = Tasks.without(root.openTasks, tempId)
+        root.backlogTasks = Tasks.without(root.backlogTasks, tempId)
+        if (addField.text === "") {
+          addField.text = title
+          addNotes.text = notes
         }
-        break
       }
-      root.openTasks = tasks
     })
   }
 
   // The row plays its check-off animation (TaskRow transitions) while the
-  // change is already on its way to Google; the task moves between the open
-  // and completed lists once the row has faded out.
-  readonly property int doneAnimMs: 620
-  readonly property int deleteAnimMs: 360
+  // change is already on its way to Google; the task moves to its new tab
+  // once the row has faded out.
+  readonly property int doneAnimMs: Style.duration(620)
+  readonly property int deleteAnimMs: Style.duration(340)
+  readonly property int moveAnimMs: Style.duration(300)
 
   function setDone(task, done) {
     if (root.busy(task)) return
     root.setPending(task.id, true)
     root.setLeaving(task.id, done ? "done" : "undo")
-    root.enqueue([done ? "done" : "undo", task.id].concat(root.listArgs()), function(data) {
+    root.enqueue([done ? "done" : "undo", task.id].concat(root.taskListArgs(task)), function(data) {
       root.setPending(task.id, false)
     })
     root.after(root.doneAnimMs, function() { root.commitDone(task.id, done) })
@@ -394,20 +452,59 @@ Panel {
 
   function commitDone(id, done) {
     root.setLeaving(id, "")
-    // Gone already: the list was switched, or a snapshot moved it.
-    var task = root.findTask(done ? root.openTasks : root.completedTasks, id)
-    if (!task) return
-    var moved = Object.assign({}, task, { completed: done, depth: done ? 0 : task.depth })
     if (done) {
-      root.openTasks = root.openTasks.filter(function(t) { return t.id !== id })
-      root.completedTasks = [moved].concat(root.completedTasks)
+      // Gone already: the list was switched, or a snapshot moved it.
+      var open = Tasks.findIndex(root.openTasks, id) >= 0 ? root.openTasks : root.backlogTasks
+      var i = Tasks.findIndex(open, id)
+      if (i < 0) return
+      var finished = Object.assign({}, open[i], { completed: true, completedAt: new Date().toISOString(), depth: 0 })
+      root.openTasks = Tasks.without(root.openTasks, id)
+      root.backlogTasks = Tasks.without(root.backlogTasks, id)
+      root.completedTasks = [finished].concat(root.completedTasks)
       root.completedCount++
     } else {
-      root.completedTasks = root.completedTasks.filter(function(t) { return t.id !== id })
-      root.openTasks = [moved].concat(root.openTasks)
+      var j = Tasks.findIndex(root.completedTasks, id)
+      if (j < 0) return
+      var reopened = Object.assign({}, root.completedTasks[j], { completed: false, completedAt: "" })
+      root.completedTasks = Tasks.without(root.completedTasks, id)
       root.completedCount = Math.max(0, root.completedCount - 1)
+      root.placeOpen(reopened)
     }
     root.clampCursor()
+  }
+
+  // Start (backlog -> current list) or park (current list -> backlog).
+  // Google keeps the task id across lists.
+  function moveTask(task) {
+    if (root.busy(task) || task.completed || !root.currentList) return
+    var toBacklog = !root.inBacklog(task)
+    var args = ["move", task.id].concat(root.taskListArgs(task))
+    if (!toBacklog) args = args.concat(["--to-id", root.currentList.id])
+    else args = args.concat(root.backlogId !== "" ? ["--to-id", root.backlogId] : ["--to", "backlog"])
+    root.armedDelete = ""
+    root.setPending(task.id, true)
+    root.setLeaving(task.id, "move")
+    root.enqueue(args, function(data) {
+      root.setPending(task.id, false)
+      if (data.ok && toBacklog && data.list) {
+        root.backlogList = data.list
+        // The Backlog list may have just been made; point the task at it.
+        root.replaceTask(task.id, { list: data.list.id })
+      }
+    })
+    root.after(root.moveAnimMs, function() {
+      root.setLeaving(task.id, "")
+      var current = root.findAnywhere(task.id)
+      if (!current || current.completed) return
+      // backlogId is "" until Google answers when the list is being made.
+      var listId = toBacklog ? root.backlogId : (root.currentList ? root.currentList.id : current.list)
+      var moved = Object.assign({}, current, { list: listId, depth: 0 })
+      root.openTasks = Tasks.without(root.openTasks, task.id)
+      root.backlogTasks = Tasks.without(root.backlogTasks, task.id)
+      if (toBacklog) root.backlogTasks = [moved].concat(root.backlogTasks)
+      else root.openTasks = [moved].concat(root.openTasks)
+      root.clampCursor()
+    })
   }
 
   function deleteTask(task) {
@@ -419,49 +516,119 @@ Panel {
     }
     root.armedDelete = ""
     root.setLeaving(task.id, "delete")
-    root.enqueue(["delete", task.id].concat(root.listArgs()), function(data) {})
+    root.enqueue(["delete", task.id].concat(root.taskListArgs(task)), function(data) {})
     root.after(root.deleteAnimMs, function() { root.commitDelete(task.id) })
   }
 
   function commitDelete(id) {
     root.setLeaving(id, "")
-    if (root.findTask(root.completedTasks, id)) {
-      root.completedTasks = root.completedTasks.filter(function(t) { return t.id !== id })
+    if (Tasks.findIndex(root.completedTasks, id) >= 0) {
+      root.completedTasks = Tasks.without(root.completedTasks, id)
       root.completedCount = Math.max(0, root.completedCount - 1)
-    } else {
-      root.openTasks = root.openTasks.filter(function(t) { return t.id !== id })
     }
+    root.openTasks = Tasks.without(root.openTasks, id)
+    root.backlogTasks = Tasks.without(root.backlogTasks, id)
     root.clampCursor()
+  }
+
+  // Deletes every completed task of the current list and the backlog from
+  // Google. Asks once: the first press only arms it.
+  function clearCompleted() {
+    if (root.completedCount === 0 || !root.currentList) return
+    if (!root.armedClear) {
+      root.armedClear = true
+      disarmTimer.restart()
+      return
+    }
+    root.armedClear = false
+    var args = ["clear", "--list-id", root.currentList.id]
+    if (root.backlogId !== "") args = args.concat(["--list-id", root.backlogId])
+    root.completedTasks = []
+    root.completedCount = 0
+    root.cursor = -1
+    root.enqueue(args, function(data) {})
+  }
+
+  function setPriority(task, priority) {
+    if (root.busy(task) || root.editingId !== "") return
+    priority = Tasks.normalizePriority(priority)
+    var old = task.priority
+    if (priority === old) return
+    root.replaceTask(task.id, { priority: priority })
+    root.setPending(task.id, true)
+    root.enqueue(["edit", task.id, "--priority", priority, "--notes=" + (task.description || "")].concat(root.taskListArgs(task)), function(data) {
+      root.setPending(task.id, false)
+      if (!data.ok) root.replaceTask(task.id, { priority: old })
+    })
+  }
+
+  function toggleExpanded(id) {
+    var e = Object.assign({}, root.expandedIds)
+    if (e[id]) delete e[id]
+    else e[id] = true
+    root.expandedIds = e
   }
 
   function startEdit(task) {
     if (root.busy(task) || root.editingId !== "") return
     root.armedDelete = ""
-    root.editDraft = task.title
+    root.editTitle = task.title
+    root.editNotes = task.description || ""
+    root.editPriority = Tasks.normalizePriority(task.priority)
     root.editingId = task.id
   }
 
-  function saveEdit(task, text) {
-    var title = String(text || "").trim()
-    var old = task.title
-    if (title !== "" && title !== old) {
-      root.replaceTask(task.id, { title: title })
+  // Enter, the pencil, closing the panel and changing tabs save; Esc doesn't.
+  function saveEdit() {
+    if (root.editingId === "") return
+    var task = root.findAnywhere(root.editingId)
+    if (!task) {
+      root.endEdit()
+      return
+    }
+    var title = Tasks.trim(root.editTitle)
+    var notes = Tasks.trim(root.editNotes)
+    var priority = root.editPriority
+    var args = ["edit", task.id]
+    var changes = {}
+    if (title !== "" && title !== task.title) {
+      args.push("--title=" + title)
+      changes.title = title
+    }
+    if (notes !== Tasks.trim(task.description) || priority !== task.priority) {
+      args.push("--notes=" + notes, "--priority", priority)
+      changes.description = notes
+      changes.priority = priority
+    }
+    if (args.length > 2) {
+      var old = { title: task.title, description: task.description, priority: task.priority }
+      root.replaceTask(task.id, changes)
       root.setPending(task.id, true)
-      root.enqueue(["edit", task.id, "--title", title].concat(root.listArgs()), function(data) {
+      root.enqueue(args.concat(root.taskListArgs(task)), function(data) {
         root.setPending(task.id, false)
-        if (!data.ok) root.replaceTask(task.id, { title: old })
+        if (!data.ok) root.replaceTask(task.id, old)
       })
     }
     root.endEdit()
   }
 
-  // Saves nothing: Enter goes through saveEdit, Esc and clicking away end here.
   function endEdit() {
     if (root.editingId === "") return
     root.editingId = ""
-    root.editDraft = ""
-    if (root.opened && !addField.activeFocus) keyCatcher.forceActiveFocus()
+    if (root.opened && !addField.activeFocus && !searchField.activeFocus) keyCatcher.forceActiveFocus()
     if (root.snapshotWanted) root.requestSnapshot(root.snapshotArgs)
+  }
+
+  function setTab(tab) {
+    tab = Tasks.normalizeTab(tab)
+    if (tab === root.activeTab) return
+    root.saveEdit()
+    root.armedDelete = ""
+    root.armedClear = false
+    root.activeTab = tab
+    root.cursor = -1
+    taskList.positionViewAtBeginning()
+    tabSaveTimer.restart()
   }
 
   function switchList(step) {
@@ -469,20 +636,13 @@ Panel {
     var idx = 0
     for (var i = 0; i < root.lists.length; i++) if (root.lists[i].id === root.currentList.id) idx = i
     var next = root.lists[(idx + step + root.lists.length) % root.lists.length]
-    root.endEdit()
+    root.saveEdit()
     root.currentList = next
     root.openTasks = []
     root.completedTasks = []
     root.completedCount = 0
     root.cursor = -1
     root.requestSnapshot(["use", next.id])
-  }
-
-  function activateRow(index) {
-    var row = root.rows[index]
-    if (!row) return
-    if (row.kind === "completedHeader") root.showCompleted = !root.showCompleted
-    else root.setDone(row.task, !row.task.completed)
   }
 
   function signIn() {
@@ -506,32 +666,52 @@ Panel {
       root.cursor = dy > 0 ? 0 : root.rows.length - 1
       return
     }
-    var next = root.cursor + dy
-    if (next < 0) {
-      root.cursor = -1
-      addField.forceActiveFocus()
-      return
-    }
-    root.cursor = Math.min(root.rows.length - 1, next)
+    root.cursor = Math.max(-1, Math.min(root.rows.length - 1, root.cursor + dy))
+  }
+
+  function cursorTask() {
+    var row = root.rows[root.cursor]
+    return row ? row.task : null
   }
 
   function focusAdd() {
     // Hidden while signed out or before the first load. Focusing it then
     // would block keyCatcher, and Esc would stop closing the panel.
     if (!addField.visible) return
+    root.saveEdit()
     root.cursor = -1
     addField.forceActiveFocus()
   }
 
-  function leaveAdd() {
+  function focusSearch() {
+    if (!searchField.visible) return
+    root.saveEdit()
+    root.cursor = -1
+    searchField.forceActiveFocus()
+    searchField.selectAll()
+  }
+
+  function leaveField() {
     keyCatcher.forceActiveFocus()
+  }
+
+  function submitAdd() {
+    var title = Tasks.trim(addField.text)
+    if (title === "") {
+      addField.forceActiveFocus()
+      return
+    }
+    root.addTask(title, addNotes.text, root.draftPriority)
+    addField.text = ""
+    addNotes.text = ""
+    addField.forceActiveFocus()
   }
 
   // xkb keycodes (evdev + 8) of the US-QWERTY keys the panel binds. On a
   // non-Latin layout (Hebrew: j types "ח") event.text matches none of them,
   // so those keys are read by physical position instead.
   readonly property var qwertyKeys: ({ 38: "a", 54: "c", 26: "e", 43: "h", 31: "i", 44: "j",
-    45: "k", 46: "l", 32: "o", 27: "r", 53: "x", 61: "/" })
+    45: "k", 46: "l", 57: "n", 32: "o", 33: "p", 27: "r", 53: "x", 61: "/" })
 
   function latinKey(event) {
     var t = event.text || ""
@@ -544,7 +724,9 @@ Panel {
 
   // ------------------------------------------------------------- lifecycle
 
-  implicitWidth: button.implicitWidth
+  // Room on the right for the count badge where it overhangs the button.
+  implicitWidth: button.implicitWidth + (countBadge.visible
+    ? Math.max(0, countBadge.x + countBadge.width - button.implicitWidth) : 0)
   implicitHeight: button.implicitHeight
 
   Component.onCompleted: root.refresh()
@@ -553,11 +735,11 @@ Panel {
     if (opened) {
       root.cursor = -1
       root.armedDelete = ""
+      root.armedClear = false
       root.nowSec = Math.floor(Date.now() / 1000)
       if (root.nowSec - root.fetchedAt > 30) root.refresh()
     } else {
-      root.endEdit()
-      root.showCompleted = false
+      root.saveEdit()
     }
   }
 
@@ -569,7 +751,7 @@ Panel {
     function show(): void { root.open() }
     function hide(): void { root.close() }
     function toggle(): void { root.toggle() }
-    // Open the panel with the cursor in the "Add a task" field.
+    // Open the panel with the cursor in "Add a task".
     function compose(): void { root.compose() }
     function refresh(): void { root.refresh() }
   }
@@ -637,7 +819,10 @@ Panel {
   Timer {
     id: disarmTimer
     interval: 3000
-    onTriggered: root.armedDelete = ""
+    onTriggered: {
+      root.armedDelete = ""
+      root.armedClear = false
+    }
   }
 
   // One-shot timers made by after().
@@ -668,41 +853,87 @@ Panel {
     onFileChanged: if (root.signedOut) root.refresh()
   }
 
-  // A missing file means "system" (loadFailed leaves the default alone).
+  // The last tab, so the panel opens where it was left.
   FileView {
-    id: settingsFile
-    path: root.settingsDir + "/settings.json"
-    watchChanges: true
+    id: panelStateFile
+    path: root.stateDir + "/panel.json"
     atomicWrites: true
     printErrors: false
-    onLoaded: root.loadSettings(text())
-    onFileChanged: reload()
+    onLoaded: {
+      try {
+        var data = JSON.parse(text())
+        if (data && data.tab) root.activeTab = Tasks.normalizeTab(data.tab)
+      } catch (e) {
+      }
+    }
   }
 
-  // ~/.config/gtasks may not exist yet (no client JSON saved). The CLI
-  // creates it 0700 because the client secret lives there too.
+  Timer {
+    id: tabSaveTimer
+    interval: 800
+    onTriggered: panelStateDirProc.running = true
+  }
+
   Process {
-    id: settingsDirProc
-    property string pendingText: ""
-    command: ["mkdir", "-p", "-m", "700", root.settingsDir]
-    onExited: settingsFile.setText(pendingText)
+    id: panelStateDirProc
+    command: ["mkdir", "-p", "-m", "700", root.stateDir]
+    onExited: panelStateFile.setText(JSON.stringify({ tab: root.activeTab }) + "\n")
+  }
+
+  FileView {
+    id: themeColorsFile
+    path: Quickshell.env("HOME") + "/.local/state/omarchy/current/theme/colors.toml"
+    printErrors: false
+    onLoaded: root.priorityColors = Tasks.themeColors(text())
   }
 
   // ------------------------------------------------------------- bar button
 
   WidgetButton {
     id: button
-    anchors.fill: parent
+    anchors.left: parent.left
+    anchors.top: parent.top
+    anchors.bottom: parent.bottom
+    width: implicitWidth
     bar: root.bar
-    text: root.widgetText()
+    text: root.iconGlyph
     fontSize: Style.bar.iconFont
-    foreground: root.signedOut || (root.errorText !== "" && !root.loadedOnce) ? Color.muted : root.barForeground
+    foreground: root.signedOut || (root.errorText !== "" && !root.loadedOnce) ? Commons.Color.muted : root.barForeground
     dimmed: root.loading && !root.loadedOnce
+    active: root.ready && root.highestOngoing === "critical"
+    activeColor: root.badgeColor
     tooltipText: root.tooltip()
     onPressed: function(buttonCode) {
       if (buttonCode === Qt.RightButton) root.refresh()
       else if (buttonCode === Qt.MiddleButton) root.compose()
       else root.toggle()
+    }
+  }
+
+  // Open count, colored by the highest priority among the open tasks.
+  Rectangle {
+    id: countBadge
+    visible: root.showCount && root.ready && root.openCount > 0
+    // Over the icon's top-right corner.
+    x: Math.round(button.implicitWidth / 2 + Style.space(3))
+    y: Math.max(0, Math.round(button.height / 2 - Style.bar.iconFont / 2 - height / 2 + Style.space(1)))
+    z: 10
+    width: Math.max(height, badgeLabel.implicitWidth + Style.space(5))
+    height: Style.space(12)
+    radius: height / 2
+    color: root.badgeColor
+    border.width: 1
+    border.color: Commons.Color.bar.background
+
+    Text {
+      id: badgeLabel
+      anchors.centerIn: parent
+      textFormat: Text.PlainText
+      text: root.openCount > 99 ? "99+" : String(root.openCount)
+      color: Commons.Color.background
+      font.family: root.fontFamily
+      font.pixelSize: Math.round(Style.font.caption * 0.8)
+      font.bold: true
     }
   }
 
@@ -726,106 +957,146 @@ Panel {
     bar: root.bar
     open: root.opened
     focusTarget: keyCatcher
-    contentWidth: panel.fittedContentWidth(Style.space(360))
-    contentHeight: panel.fittedContentHeight(column.implicitHeight, Style.space(620))
+    contentWidth: panel.fittedContentWidth(Style.space(540))
+    contentHeight: panel.fittedContentHeight(column.implicitHeight)
+
+    // Room the task list may take: what the screen leaves under the bar,
+    // at most 760px of panel, minus everything else in it.
+    readonly property real maxContentHeight: Math.min(Style.space(760),
+      panel.availableCardHeight > 0 ? panel.availableCardHeight - panel.verticalContentInset : Style.space(760))
 
     LayoutKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      blocked: addField.activeFocus || root.editingId !== ""
-      LayoutMirroring.enabled: root.rtl
-      LayoutMirroring.childrenInherit: true
+      blocked: addField.activeFocus || addNotes.activeFocus || searchField.activeFocus || root.editingId !== ""
 
       onCloseRequested: {
-        if (root.armedDelete !== "") root.armedDelete = ""
-        else root.close()
+        if (root.armedDelete !== "" || root.armedClear) {
+          root.armedDelete = ""
+          root.armedClear = false
+        } else {
+          root.close()
+        }
       }
       onTabRequested: function(direction) { root.switchPanel(direction) }
       onMoveRequested: function(dx, dy) {
-        // Left/h always goes to the list whose button sits on the left,
-        // which in a right-to-left panel is the next one.
-        if (dx !== 0) root.switchList(root.rtl ? -dx : dx)
+        if (dx !== 0) root.setTab(Tasks.cycleTab(root.activeTab, dx))
         else root.moveCursor(dy)
       }
-      onActivateRequested: if (root.cursor >= 0) root.activateRow(root.cursor)
+      onActivateRequested: {
+        var task = root.cursorTask()
+        if (task) root.setDone(task, !task.completed)
+      }
+      onExpandRequested: {
+        var task = root.cursorTask()
+        if (task) root.toggleExpanded(task.id)
+      }
       onDeleteRequested: {
-        var row = root.rows[root.cursor]
-        if (row && row.kind === "task") root.deleteTask(row.task)
+        var task = root.cursorTask()
+        if (task) root.deleteTask(task)
       }
       onTextKey: function(t) {
-        if (t === "a" || t === "i" || t === "o" || t === "/") root.focusAdd()
+        var task = root.cursorTask()
+        if (t === "n" || t === "a" || t === "i" || t === "o") root.focusAdd()
+        else if (t === "/") root.focusSearch()
         else if (t === "r" || t === "R") root.refresh()
-        else if (t === "c") root.showCompleted = !root.showCompleted
-        else if (t === "e") {
-          var row = root.rows[root.cursor]
-          if (row && row.kind === "task") root.startEdit(row.task)
-        }
+        else if (t === "H") root.switchList(-1)
+        else if (t === "L") root.switchList(1)
+        else if (t === "C" && root.activeTab === "complete") root.clearCompleted()
+        else if (t === "e" && task) root.startEdit(task)
+        else if (t === "p" && task) root.moveTask(task)
+        else if (t >= "1" && t <= "4" && task && !task.completed) root.setPriority(task, Tasks.PRIORITIES[Number(t) - 1])
       }
 
       Column {
         id: column
         width: parent.width
-        spacing: Style.space(12)
+        spacing: Style.space(10)
 
-        PanelHero {
+        // ---- header
+
+        Item {
+          id: header
           width: parent.width
-          title: root.currentList ? root.currentList.title : root.tr("appName")
-          meta: root.heroMeta()
-          foreground: root.foreground
-          fontFamily: root.fontFamily
-          iconOpacity: root.loading ? 0.45 : 1.0
-          iconComponent: Component {
+          height: Math.max(headerText.implicitHeight, headerButtons.implicitHeight)
+
+          Column {
+            id: headerText
+            anchors.left: parent.left
+            anchors.right: headerButtons.left
+            anchors.rightMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(1)
+
             Text {
+              width: parent.width
               textFormat: Text.PlainText
-              text: root.iconGlyph
-              color: root.signedOut ? root.dim : root.foreground
+              text: root.tr("appName")
+              color: root.foreground
               font.family: root.fontFamily
-              font.pixelSize: Style.font.display
+              font.pixelSize: Style.font.title
+              font.bold: true
+              elide: Text.ElideRight
+            }
+
+            Text {
+              width: parent.width
+              visible: text !== ""
+              textFormat: Text.PlainText
+              text: root.headerMeta()
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              elide: Text.ElideRight
             }
           }
-          trailingControl: Component {
-            Row {
-              spacing: Style.space(2)
-              // The Row mirrors in right-to-left, which puts "previous" on
-              // the right; its chevron has to point right to match.
-              PanelActionButton {
-                visible: root.lists.length > 1
-                iconText: root.rtl ? root.nextGlyph : root.prevGlyph
-                tooltipText: root.tr("prevList", root.rtl ? "l" : "h")
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                onClicked: root.switchList(-1)
-              }
-              PanelActionButton {
-                visible: root.lists.length > 1
-                iconText: root.rtl ? root.prevGlyph : root.nextGlyph
-                tooltipText: root.tr("nextList", root.rtl ? "h" : "l")
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                onClicked: root.switchList(1)
-              }
-              PanelActionButton {
-                iconText: root.refreshGlyph
-                tooltipText: root.tr("refresh")
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                enabled: !root.loading
-                onClicked: root.refresh()
-              }
-              PanelActionButton {
-                iconText: root.languageGlyph
-                tooltipText: root.tr("language", root.languageLabel(root.languagePref))
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                onClicked: root.cycleLanguage()
-              }
-              PanelActionButton {
-                iconText: root.webGlyph
-                tooltipText: root.tr("openWeb")
-                foreground: root.foreground
-                fontFamily: root.fontFamily
-                onClicked: root.openWeb()
-              }
+
+          Row {
+            id: headerButtons
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            spacing: Style.space(2)
+
+            Text {
+              visible: root.ready
+              anchors.verticalCenter: parent.verticalCenter
+              rightPadding: Style.space(6)
+              textFormat: Text.PlainText
+              text: root.tr("headerHints")
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+            }
+            PanelActionButton {
+              visible: root.lists.length > 1
+              iconText: root.prevGlyph
+              tooltipText: root.tr("prevList")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onClicked: root.switchList(-1)
+            }
+            PanelActionButton {
+              visible: root.lists.length > 1
+              iconText: root.nextGlyph
+              tooltipText: root.tr("nextList")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onClicked: root.switchList(1)
+            }
+            PanelActionButton {
+              iconText: root.refreshGlyph
+              tooltipText: root.tr("refresh")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              enabled: !root.loading
+              onClicked: root.refresh()
+            }
+            PanelActionButton {
+              iconText: root.webGlyph
+              tooltipText: root.tr("openWeb")
+              foreground: root.foreground
+              fontFamily: root.fontFamily
+              onClicked: root.openWeb()
             }
           }
         }
@@ -833,6 +1104,7 @@ Panel {
         // ---- not connected
 
         Column {
+          id: signedOutBlock
           visible: root.signedOut
           width: parent.width
           spacing: Style.space(10)
@@ -861,6 +1133,7 @@ Panel {
         // ---- error banner (signed in, but the last call failed)
 
         Text {
+          id: errorBanner
           textFormat: Text.PlainText
           visible: text !== "" && !root.signedOut
           width: parent.width
@@ -875,6 +1148,7 @@ Panel {
         }
 
         Text {
+          id: expiryNote
           textFormat: Text.PlainText
           visible: root.refreshExpiresAt > 0 && !root.signedOut
           width: parent.width
@@ -888,47 +1162,98 @@ Panel {
           wrapMode: Text.WordWrap
         }
 
-        // ---- add
+        // ---- search
 
         TextField {
-          id: addField
-          visible: !root.signedOut && root.loadedOnce
+          id: searchField
+          objectName: "searchField"
+          visible: root.ready
           width: parent.width
-          placeholderText: root.tr("addPlaceholder")
+          placeholderText: root.tr("searchPlaceholder")
           foreground: root.foreground
           font.family: root.fontFamily
           font.pixelSize: Style.font.body
-          onAccepted: {
-            var title = text
-            text = ""
-            root.addTask(title)
+          onTextChanged: {
+            root.query = text
+            root.cursor = -1
           }
           Keys.onEscapePressed: function(event) {
             if (text !== "") text = ""
-            else root.leaveAdd()
+            else root.leaveField()
             event.accepted = true
           }
           Keys.onDownPressed: function(event) {
-            root.leaveAdd()
-            root.moveCursor(1)
+            root.leaveField()
+            root.cursor = root.rows.length > 0 ? 0 : -1
+            event.accepted = true
+          }
+          Keys.onReturnPressed: function(event) {
+            root.leaveField()
+            root.cursor = root.rows.length > 0 ? 0 : -1
             event.accepted = true
           }
           Keys.onTabPressed: function(event) {
-            root.leaveAdd()
+            root.leaveField()
             root.switchPanel(1)
             event.accepted = true
           }
-          onActiveFocusChanged: if (activeFocus) root.cursor = -1
+        }
+
+        // ---- tabs
+
+        Rectangle {
+          id: tabRow
+          visible: root.ready
+          width: parent.width
+          height: Style.space(38)
+          radius: Style.cornerRadius
+          color: Util.alpha(root.foreground, 0.05)
+          border.width: 1
+          border.color: Util.alpha(root.foreground, 0.10)
+
+          Row {
+            anchors.fill: parent
+            anchors.margins: Style.space(3)
+            spacing: Style.space(3)
+
+            Repeater {
+              model: Tasks.TABS
+
+              TabChip {
+                required property string modelData
+                width: (tabRow.width - Style.space(3) * 4) / 3
+                height: parent.height
+                label: root.tabLabel(modelData)
+                count: root.tabCount(modelData)
+                selected: root.activeTab === modelData
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                onClicked: root.setTab(modelData)
+              }
+            }
+          }
         }
 
         // ---- tasks
 
         ListView {
           id: taskList
-          visible: !root.signedOut && root.loadedOnce && root.rows.length > 0
+          visible: root.ready && root.rows.length > 0
           width: parent.width
-          height: Math.min(contentHeight, Style.space(440))
-          spacing: Style.space(2)
+          height: Math.min(contentHeight, listCap)
+          // Everything else in the panel, so the list takes what is left.
+          readonly property real chrome: {
+            var h = 0, n = 0
+            var others = [header, signedOutBlock, errorBanner, expiryNote, searchField, tabRow, emptyText, clearRow, composer]
+            for (var i = 0; i < others.length; i++) {
+              if (!others[i].visible) continue
+              h += others[i].height
+              n++
+            }
+            return h + n * column.spacing
+          }
+          readonly property real listCap: Math.max(Style.space(120), panel.maxContentHeight - chrome)
+          spacing: 0
           clip: true
           boundsBehavior: Flickable.StopAtBounds
           interactive: contentHeight > height
@@ -944,43 +1269,165 @@ Panel {
             if (currentIndex >= 0) positionViewAtIndex(currentIndex, ListView.Contain)
           }
 
-          delegate: Loader {
-            id: rowLoader
+          delegate: TaskRow {
             required property var modelData
             required property int index
-            width: ListView.view.width
-            sourceComponent: modelData.kind === "completedHeader" ? completedHeaderRow : taskRow
-
-            Component {
-              id: taskRow
-              TaskRow { task: rowLoader.modelData.task; rowIndex: rowLoader.index }
-            }
-            Component {
-              id: completedHeaderRow
-              CompletedHeader { rowIndex: rowLoader.index }
-            }
+            task: modelData.task
+            rowIndex: index
           }
         }
 
         Text {
-          textFormat: Text.PlainText
-          visible: !root.signedOut && root.loadedOnce && root.rows.length === 0
+          id: emptyText
+          visible: root.ready && root.rows.length === 0
           width: parent.width
-          text: root.tr("noTasks")
+          topPadding: Style.space(10)
+          bottomPadding: Style.space(10)
+          textFormat: Text.PlainText
+          horizontalAlignment: Text.AlignHCenter
+          wrapMode: Text.WordWrap
+          text: root.emptyText()
           color: root.dim
           font.family: root.fontFamily
-          font.pixelSize: Style.font.bodySmall
+          font.pixelSize: Style.font.body
+          font.italic: true
         }
 
-        Text {
-          textFormat: Text.PlainText
-          visible: !root.signedOut && root.loadedOnce
+        Item {
+          id: clearRow
+          visible: root.ready && root.activeTab === "complete" && root.completedCount > 0 && root.query === ""
           width: parent.width
-          text: root.tr("hints")
-          color: root.dim
-          font.family: root.fontFamily
-          font.pixelSize: Style.font.caption
-          wrapMode: Text.WordWrap
+          height: clearButton.implicitHeight
+
+          Button {
+            id: clearButton
+            anchors.right: parent.right
+            text: root.armedClear ? root.tr("clearConfirm", root.completedCount) : root.tr("clearCompleted")
+            tooltipText: root.tr("clearTooltip")
+            foreground: root.armedClear ? root.urgent : root.foreground
+            fontFamily: root.fontFamily
+            bordered: true
+            onClicked: root.clearCompleted()
+          }
+        }
+
+        // ---- add
+
+        Rectangle {
+          id: composer
+          visible: root.ready
+          width: parent.width
+          height: composerColumn.implicitHeight + Style.space(20)
+          radius: Style.cornerRadius
+          color: Util.alpha(root.foreground, 0.04)
+          border.width: 1
+          border.color: Util.alpha(root.foreground, 0.10)
+
+          readonly property bool expanded: addField.activeFocus || addNotes.activeFocus
+            || Tasks.trim(addField.text) !== "" || Tasks.trim(addNotes.text) !== ""
+
+          Column {
+            id: composerColumn
+            anchors.left: parent.left
+            anchors.right: parent.right
+            anchors.top: parent.top
+            anchors.margins: Style.space(10)
+            spacing: Style.space(8)
+
+            Text {
+              width: parent.width
+              textFormat: Text.PlainText
+              text: root.tr("newIn", root.tabLabel(root.addTab)).toUpperCase()
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              font.letterSpacing: 0.6
+            }
+
+            TextField {
+              id: addField
+              objectName: "addField"
+              width: parent.width
+              placeholderText: root.addTab === "backlog" ? root.tr("addPlaceholderBacklog") : root.tr("addPlaceholder")
+              foreground: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              onAccepted: root.submitAdd()
+              onActiveFocusChanged: if (activeFocus) root.cursor = -1
+              Keys.onEscapePressed: function(event) {
+                if (text !== "" || addNotes.text !== "") {
+                  text = ""
+                  addNotes.text = ""
+                } else {
+                  root.leaveField()
+                }
+                event.accepted = true
+              }
+              Keys.onUpPressed: function(event) {
+                root.leaveField()
+                root.cursor = root.rows.length - 1
+                event.accepted = true
+              }
+              Keys.onTabPressed: function(event) {
+                addNotes.forceActiveFocus()
+                event.accepted = true
+              }
+            }
+
+            NotesArea {
+              id: addNotes
+              visible: composer.expanded
+              width: parent.width
+              foreground: root.foreground
+              font.family: root.fontFamily
+              placeholderText: root.tr("descPlaceholder")
+              onSubmitted: root.submitAdd()
+              onEscapePressed: root.leaveField()
+              onTabPressed: addField.forceActiveFocus()
+            }
+
+            Item {
+              visible: composer.expanded
+              width: parent.width
+              height: Math.max(addChips.implicitHeight, addButton.implicitHeight)
+
+              Flow {
+                id: addChips
+                anchors.left: parent.left
+                anchors.right: addButton.left
+                anchors.rightMargin: Style.space(10)
+                anchors.verticalCenter: parent.verticalCenter
+                spacing: Style.space(6)
+
+                Repeater {
+                  model: Tasks.PRIORITIES
+
+                  PriorityChip {
+                    required property string modelData
+                    label: root.priorityLabel(modelData)
+                    accent: root.priorityColor(modelData)
+                    selected: root.draftPriority === modelData
+                    foreground: root.foreground
+                    fontFamily: root.fontFamily
+                    onClicked: root.draftPriority = modelData
+                  }
+                }
+              }
+
+              Button {
+                id: addButton
+                anchors.right: parent.right
+                anchors.verticalCenter: parent.verticalCenter
+                text: root.tr("add")
+                foreground: root.foreground
+                fontFamily: root.fontFamily
+                bordered: true
+                enabled: Tasks.trim(addField.text) !== ""
+                onClicked: root.submitAdd()
+              }
+            }
+          }
         }
       }
     }
@@ -988,7 +1435,7 @@ Panel {
 
   // ------------------------------------------------------------- rows
 
-  component TaskRow: CursorSurface {
+  component TaskRow: Item {
     id: row
     required property var task
     required property int rowIndex
@@ -997,24 +1444,33 @@ Panel {
     readonly property bool armed: root.armedDelete === task.id
     readonly property bool editing: root.editingId === task.id
     readonly property bool temporary: task.id.indexOf("pending-") === 0
-    // "done" | "undo" | "delete" while the row animates out, else "".
+    readonly property bool expanded: !!root.expandedIds[task.id] && !editing
+    readonly property bool hasCursor: root.cursor === rowIndex && leaveKind === ""
+    readonly property bool parked: root.inBacklog(task)
+    // "done" | "undo" | "delete" | "move" while the row animates out, else "".
     readonly property string leaveKind: root.leaving[task.id] || ""
-    // Checking off flips the glyph at once; the task moves lists after the fade.
+    // Checking off flips the circle at once; the task moves tabs after the fade.
     readonly property bool looksDone: row.leaveKind === "done" ? true : row.leaveKind === "undo" ? false : task.completed
+    readonly property string priority: Tasks.normalizePriority(editing ? root.editPriority : task.priority)
+    readonly property color accent: root.priorityColor(row.priority)
     readonly property var due: root.dueInfo(task)
-    readonly property string note: root.firstLine(task.notes)
-    readonly property real indent: Math.min(3, task.depth || 0) * Style.space(18)
+    readonly property string description: Tasks.trim(task.description)
+    // Subtasks indent under their parent, but not in search results.
+    readonly property real indent: root.query === "" ? Math.min(3, task.depth || 0) * Style.space(18) : 0
+    readonly property bool chromeVisible: (row.hasCursor || rowHover.hovered || row.expanded || row.editing || row.armed)
+      && !row.temporary && row.leaveKind === ""
+    // The first line: pill, title and buttons are centered on it.
+    readonly property real band: Style.space(24)
+    readonly property real pad: Style.space(9)
 
     // Exit animation: collapse 1 -> 0 folds the row away, slide pushes it
     // toward the trash button.
     property real collapse: 1
     property real slide: 0
 
-    width: parent ? parent.width : 0
-    implicitHeight: Math.max(Style.space(32), labels.implicitHeight + Style.space(12)) * row.collapse
+    width: ListView.view ? ListView.view.width : 0
+    height: (card.height + Style.space(6)) * row.collapse
     clip: true
-    hasCursor: root.cursor === rowIndex && row.leaveKind === ""
-    foreground: root.foreground
     transform: Translate { x: row.slide }
 
     states: [
@@ -1024,189 +1480,334 @@ Panel {
         PropertyChanges { target: row; collapse: 0; opacity: 0 }
       },
       State {
+        name: "moved"
+        when: row.leaveKind === "move"
+        PropertyChanges { target: row; collapse: 0; opacity: 0 }
+      },
+      State {
         name: "deleted"
         when: row.leaveKind === "delete"
-        // Transforms don't mirror with the layout, so flip by hand.
-        PropertyChanges { target: row; collapse: 0; opacity: 0; slide: (root.rtl ? -1 : 1) * Style.space(40) }
+        PropertyChanges { target: row; collapse: 0; opacity: 0; slide: Style.space(40) }
       }
     ]
 
-    // Both finish before root.doneAnimMs / deleteAnimMs commit the change.
+    // Each finishes before doneAnimMs / moveAnimMs / deleteAnimMs commits it.
     transitions: [
       Transition {
         to: "checked"
         SequentialAnimation {
-          NumberAnimation { target: check; property: "scale"; to: 1.3; duration: 90; easing.type: Easing.OutCubic }
-          NumberAnimation { target: check; property: "scale"; to: 1; duration: 130; easing.type: Easing.OutCubic }
-          PauseAnimation { duration: 140 }
-          NumberAnimation { properties: "collapse,opacity"; duration: 220; easing.type: Easing.OutCubic }
+          NumberAnimation { target: check; property: "scale"; to: 1.25; duration: Style.duration(90); easing.type: Easing.OutCubic }
+          NumberAnimation { target: check; property: "scale"; to: 1; duration: Style.duration(130); easing.type: Easing.OutCubic }
+          PauseAnimation { duration: Style.duration(140) }
+          NumberAnimation { properties: "collapse,opacity"; duration: Style.duration(220); easing.type: Easing.OutCubic }
         }
+      },
+      Transition {
+        to: "moved"
+        NumberAnimation { properties: "collapse,opacity"; duration: Style.duration(240); easing.type: Easing.OutCubic }
       },
       Transition {
         to: "deleted"
         SequentialAnimation {
-          NumberAnimation { properties: "slide,opacity"; duration: 180; easing.type: Easing.OutCubic }
-          NumberAnimation { properties: "collapse"; duration: 160; easing.type: Easing.OutCubic }
+          NumberAnimation { properties: "slide,opacity"; duration: Style.duration(170); easing.type: Easing.OutCubic }
+          NumberAnimation { properties: "collapse"; duration: Style.duration(150); easing.type: Easing.OutCubic }
         }
       }
     ]
 
-    MouseArea {
-      id: rowMouse
-      anchors.fill: parent
-      enabled: !row.editing
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onEntered: root.cursor = row.rowIndex
-      onClicked: {
-        // A click elsewhere while editing only ends the edit.
-        if (root.editingId !== "") root.endEdit()
-        else root.setDone(row.task, !row.task.completed)
-      }
+    HoverHandler {
+      id: rowHover
+      onHoveredChanged: if (hovered) root.cursor = row.rowIndex
     }
 
-    Text {
-      id: check
-      textFormat: Text.PlainText
+    Rectangle {
+      id: card
       anchors.left: parent.left
-      anchors.leftMargin: Style.space(8) + row.indent
-      anchors.verticalCenter: parent.verticalCenter
-      text: row.looksDone ? root.doneGlyph : root.openGlyph
-      color: row.looksDone ? root.dim : root.foreground
-      opacity: row.pending && row.leaveKind === "" ? 0.45 : 1.0
-      font.family: root.fontFamily
-      font.pixelSize: Style.font.iconLarge
-    }
+      anchors.right: parent.right
+      anchors.leftMargin: row.indent
+      anchors.top: parent.top
+      height: Math.max(row.band, body.implicitHeight) + row.pad * 2
+      radius: Style.cornerRadius
+      color: Util.alpha(root.foreground, row.hasCursor ? 0.085 : row.looksDone ? 0.03 : 0.045)
+      border.width: 1
+      border.color: row.editing ? Util.alpha(Commons.Color.accent, 0.6)
+        : Util.alpha(root.foreground, row.hasCursor ? 0.22 : 0.10)
+      Behavior on color { ColorAnimation { duration: Style.duration(90) } }
 
-    Column {
-      id: labels
-      anchors.left: check.right
-      anchors.leftMargin: Style.space(10)
-      anchors.right: row.editing ? parent.right : editButton.left
-      anchors.rightMargin: Style.space(6)
-      anchors.verticalCenter: parent.verticalCenter
-      spacing: Style.space(1)
-
-      Text {
-        textFormat: Text.PlainText
-        visible: !row.editing
-        width: parent.width
-        text: row.task.title
-        color: row.looksDone ? root.dim : root.foreground
-        opacity: row.pending && row.leaveKind === "" ? 0.6 : 1.0
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.body
-        font.strikeout: row.looksDone
-        wrapMode: Text.Wrap
-        maximumLineCount: 3
-        elide: Text.ElideRight
+      // A click on the card shows or hides the description; while another
+      // row is being edited it saves that edit first.
+      MouseArea {
+        anchors.fill: parent
+        enabled: !row.editing
+        cursorShape: Qt.PointingHandCursor
+        onClicked: {
+          if (root.editingId !== "") root.saveEdit()
+          else root.toggleExpanded(row.task.id)
+        }
       }
 
-      Loader {
-        active: row.editing
-        visible: active
-        width: parent.width
-        sourceComponent: TextField {
-          foreground: root.foreground
+      // ---- check circle
+
+      Item {
+        id: check
+        anchors.left: parent.left
+        anchors.leftMargin: Style.space(12)
+        y: row.pad + (row.band - height) / 2
+        width: Style.space(20)
+        height: width
+        opacity: row.pending && row.leaveKind === "" ? 0.45 : 1.0
+
+        Rectangle {
+          anchors.fill: parent
+          radius: width / 2
+          color: row.looksDone ? row.accent : checkHover.hovered ? Util.alpha(row.accent, 0.2) : "transparent"
+          border.width: 2
+          border.color: row.accent
+
+          Text {
+            visible: row.looksDone
+            anchors.centerIn: parent
+            textFormat: Text.PlainText
+            text: root.checkGlyph
+            color: Commons.Color.background
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+            font.bold: true
+          }
+        }
+
+        HoverHandler {
+          id: checkHover
+          cursorShape: Qt.PointingHandCursor
+        }
+
+        TapHandler {
+          onTapped: root.setDone(row.task, !row.task.completed)
+        }
+      }
+
+      // ---- buttons
+
+      Row {
+        id: actions
+        anchors.right: parent.right
+        anchors.rightMargin: Style.space(6)
+        y: row.pad + (row.band - height) / 2
+        spacing: Style.space(1)
+        z: 2
+        opacity: row.chromeVisible ? 1 : 0
+        enabled: row.chromeVisible
+        Behavior on opacity { NumberAnimation { duration: Style.duration(90) } }
+
+        PanelActionButton {
+          visible: !row.editing
+          iconText: row.expanded ? root.collapseGlyph : root.expandGlyph
+          tooltipText: row.expanded ? root.tr("collapse") : root.tr("expand")
+          foreground: root.dim
+          hoverColor: root.foreground
+          fontFamily: root.fontFamily
+          onClicked: root.toggleExpanded(row.task.id)
+        }
+        PanelActionButton {
+          visible: !row.task.completed && !row.editing
+          iconText: row.parked ? root.startGlyph : root.parkGlyph
+          tooltipText: row.parked ? root.tr("start") : root.tr("park")
+          foreground: root.dim
+          hoverColor: root.foreground
+          fontFamily: root.fontFamily
+          onClicked: root.moveTask(row.task)
+        }
+        PanelActionButton {
+          iconText: root.editGlyph
+          tooltipText: row.editing ? root.tr("saveEdit") : root.tr("edit")
+          foreground: row.editing ? Commons.Color.accent : root.dim
+          hoverColor: row.editing ? Commons.Color.accent : root.foreground
+          fontFamily: root.fontFamily
+          onClicked: row.editing ? root.saveEdit() : root.startEdit(row.task)
+        }
+        PanelActionButton {
+          visible: !row.editing
+          iconText: root.trashGlyph
+          tooltipText: row.armed ? root.tr("deleteConfirm") : root.tr("delete")
+          foreground: row.armed ? root.urgent : root.dim
+          hoverColor: root.urgent
+          fontFamily: root.fontFamily
+          onClicked: root.deleteTask(row.task)
+        }
+      }
+
+      // ---- text
+
+      Column {
+        id: body
+        anchors.left: check.right
+        anchors.leftMargin: Style.space(10)
+        anchors.right: row.editing ? actions.left : parent.right
+        anchors.rightMargin: row.editing ? Style.space(6) : Style.space(10) + (row.chromeVisible ? actions.width : 0)
+        y: row.pad
+        spacing: Style.space(4)
+
+        Item {
+          id: titleLine
+          visible: !row.editing
+          width: parent.width
+          height: Math.max(row.band, titleText.y + titleText.height)
+
+          Rectangle {
+            id: pill
+            anchors.left: parent.left
+            y: (row.band - height) / 2
+            width: pillLabel.implicitWidth + Style.space(10)
+            height: pillLabel.implicitHeight + Style.space(4)
+            radius: height / 2
+            color: Util.alpha(row.accent, 0.2)
+            border.width: 1
+            border.color: Util.alpha(row.accent, 0.55)
+
+            Text {
+              id: pillLabel
+              anchors.centerIn: parent
+              textFormat: Text.PlainText
+              text: root.priorityLabel(row.priority).toUpperCase()
+              color: row.accent
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.caption
+              font.bold: true
+              font.letterSpacing: 0.6
+            }
+          }
+
+          Text {
+            id: titleText
+            anchors.left: pill.right
+            anchors.leftMargin: Style.space(8)
+            anchors.right: parent.right
+            y: Math.round((row.band - implicitHeight / Math.max(1, lineCount)) / 2)
+            textFormat: Text.PlainText
+            text: row.task.title
+            color: row.looksDone ? root.dim : root.foreground
+            opacity: row.pending && row.leaveKind === "" ? 0.6 : 1.0
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.subtitle
+            font.bold: !row.looksDone
+            font.strikeout: row.looksDone
+            wrapMode: Text.Wrap
+            maximumLineCount: row.expanded ? 12 : 2
+            elide: Text.ElideRight
+          }
+        }
+
+        // Due date, and the description's first line while collapsed.
+        Text {
+          visible: !row.editing && text !== ""
+          width: parent.width
+          textFormat: Text.PlainText
+          text: {
+            var bits = []
+            if (row.due) bits.push(row.due.label)
+            if (!row.expanded && row.description !== "") bits.push(Tasks.firstLine(row.description))
+            return bits.join(" · ")
+          }
+          color: row.due && row.due.overdue ? root.urgent : root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+          elide: Text.ElideRight
+        }
+
+        Text {
+          visible: row.expanded
+          width: parent.width
+          textFormat: Text.PlainText
+          text: row.description !== "" ? row.description : root.tr("noDescription")
+          color: row.description !== "" ? Qt.darker(root.foreground, 1.3) : root.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.body
-          Component.onCompleted: {
-            text = root.editDraft
-            selectAll()
-            forceActiveFocus()
+          font.italic: row.description === ""
+          wrapMode: Text.Wrap
+        }
+
+        Loader {
+          active: row.editing
+          visible: active
+          width: parent.width
+          sourceComponent: Column {
+            spacing: Style.space(8)
+
+            TextField {
+              id: editTitleField
+              width: parent.width
+              foreground: root.foreground
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+              Component.onCompleted: {
+                text = root.editTitle
+                selectAll()
+                forceActiveFocus()
+              }
+              onTextChanged: root.editTitle = text
+              onAccepted: root.saveEdit()
+              Keys.onEscapePressed: function(event) {
+                root.endEdit()
+                event.accepted = true
+              }
+              Keys.onTabPressed: function(event) {
+                editNotesField.forceActiveFocus()
+                event.accepted = true
+              }
+            }
+
+            NotesArea {
+              id: editNotesField
+              width: parent.width
+              foreground: root.foreground
+              font.family: root.fontFamily
+              placeholderText: root.tr("descPlaceholder")
+              Component.onCompleted: text = root.editNotes
+              onTextChanged: root.editNotes = text
+              onSubmitted: root.saveEdit()
+              onEscapePressed: root.endEdit()
+              onTabPressed: editTitleField.forceActiveFocus()
+            }
+
+            Flow {
+              width: parent.width
+              spacing: Style.space(6)
+
+              Repeater {
+                model: Tasks.PRIORITIES
+
+                PriorityChip {
+                  required property string modelData
+                  label: root.priorityLabel(modelData)
+                  accent: root.priorityColor(modelData)
+                  selected: root.editPriority === modelData
+                  foreground: root.foreground
+                  fontFamily: root.fontFamily
+                  onClicked: root.editPriority = modelData
+                }
+              }
+
+              Text {
+                height: Style.space(26)
+                leftPadding: Style.space(6)
+                verticalAlignment: Text.AlignVCenter
+                textFormat: Text.PlainText
+                text: root.tr("editHint")
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+            }
           }
-          onTextChanged: root.editDraft = text
-          onAccepted: root.saveEdit(row.task, text)
-          // Clicking the add field or another row ends the edit. Later,
-          // so the new focus holder has it before endEdit looks.
-          onActiveFocusChanged: if (!activeFocus) Qt.callLater(root.endEdit)
-          Keys.onEscapePressed: function(event) {
-            root.endEdit()
-            event.accepted = true
-          }
-          Keys.onTabPressed: function(event) { event.accepted = true }
         }
       }
-
-      Text {
-        textFormat: Text.PlainText
-        visible: text !== ""
-        width: parent.width
-        text: {
-          var bits = []
-          if (row.due) bits.push(row.due.label)
-          if (row.note !== "") bits.push(row.note)
-          return bits.join(" · ")
-        }
-        color: row.due && row.due.overdue ? root.urgent : root.dim
-        font.family: root.fontFamily
-        font.pixelSize: Style.font.caption
-        elide: Text.ElideRight
-      }
-    }
-
-    PanelActionButton {
-      id: editButton
-      anchors.right: trash.left
-      anchors.verticalCenter: parent.verticalCenter
-      visible: trash.visible
-      opacity: row.hasCursor && !row.armed ? 1.0 : 0.0
-      iconText: root.editGlyph
-      tooltipText: root.tr("edit")
-      foreground: root.dim
-      hoverColor: root.foreground
-      fontFamily: root.fontFamily
-      onHovered: function(isHovered) { if (isHovered) root.cursor = row.rowIndex }
-      onClicked: root.startEdit(row.task)
-    }
-
-    PanelActionButton {
-      id: trash
-      anchors.right: parent.right
-      anchors.rightMargin: Style.space(4)
-      anchors.verticalCenter: parent.verticalCenter
-      visible: !row.pending && !row.temporary && !row.editing
-      opacity: row.armed || row.hasCursor ? 1.0 : 0.0
-      iconText: root.trashGlyph
-      tooltipText: row.armed ? root.tr("deleteConfirm") : root.tr("delete")
-      foreground: row.armed ? root.urgent : root.dim
-      hoverColor: root.urgent
-      fontFamily: root.fontFamily
-      onHovered: function(isHovered) { if (isHovered) root.cursor = row.rowIndex }
-      onClicked: root.deleteTask(row.task)
-    }
-  }
-
-  component CompletedHeader: CursorSurface {
-    id: header
-    required property int rowIndex
-
-    width: parent ? parent.width : 0
-    implicitHeight: Style.space(30)
-    hasCursor: root.cursor === rowIndex
-    foreground: root.foreground
-
-    MouseArea {
-      anchors.fill: parent
-      hoverEnabled: true
-      cursorShape: Qt.PointingHandCursor
-      onEntered: root.cursor = header.rowIndex
-      onClicked: root.showCompleted = !root.showCompleted
-    }
-
-    PanelSectionHeader {
-      anchors.left: parent.left
-      anchors.leftMargin: Style.space(8)
-      anchors.verticalCenter: parent.verticalCenter
-      text: (root.showCompleted ? "▾ " : root.rtl ? "◂ " : "▸ ") + root.tr("completed", root.completedCount)
-      foreground: root.foreground
-      fontFamily: root.fontFamily
     }
   }
 
   // PanelKeyCatcher (qs.Ui) with the same signals, except letters go through
-  // latinKey(). PanelKeyCatcher matches event.text, so on the Hebrew layout
-  // j arrives as "ח" and none of the panel's letter keys did anything.
+  // latinKey() and Enter (expand) is told apart from Space (check off).
+  // PanelKeyCatcher matches event.text, so on the Hebrew layout j arrives as
+  // "ח" and none of the panel's letter keys did anything.
   component LayoutKeyCatcher: Item {
     id: catcher
 
@@ -1214,6 +1815,7 @@ Panel {
 
     signal moveRequested(int dx, int dy)
     signal activateRequested()
+    signal expandRequested()
     signal closeRequested()
     signal deleteRequested()
     signal tabRequested(int direction)
@@ -1245,13 +1847,19 @@ Panel {
       if (event.key === Qt.Key_Left || t === "h") {
         catcher.moveRequested(-1, 0); event.accepted = true; return
       }
-      if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter || event.key === Qt.Key_Space) {
+      if (event.key === Qt.Key_Return || event.key === Qt.Key_Enter) {
+        catcher.expandRequested(); event.accepted = true; return
+      }
+      if (event.key === Qt.Key_Space) {
         catcher.activateRequested(); event.accepted = true; return
       }
       if (t === "x" || t === "X") {
         catcher.deleteRequested(); event.accepted = true; return
       }
-      if (t.length === 1) catcher.textKey(t)
+      if (t.length === 1) {
+        catcher.textKey(t)
+        event.accepted = true
+      }
     }
   }
 }

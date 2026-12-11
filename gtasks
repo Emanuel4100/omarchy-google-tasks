@@ -10,10 +10,17 @@ flow (PKCE), keeps the refresh token in $XDG_STATE_HOME/gtasks/token.json
     gtasks lists                         show task lists
     gtasks use LIST                      make a list (id or title) the default
     gtasks show [--list ID]              show tasks
-    gtasks add TITLE [--list ID] [--notes TEXT] [--due YYYY-MM-DD]
+    gtasks add TITLE [--list ID | --backlog] [--notes TEXT] [--priority P] [--due YYYY-MM-DD]
     gtasks done|undo|delete TASK_ID [--list ID]
-    gtasks edit TASK_ID [--title TEXT] [--notes TEXT] [--due YYYY-MM-DD] [--list ID]
+    gtasks edit TASK_ID [--title TEXT] [--notes TEXT] [--priority P] [--due YYYY-MM-DD] [--list ID]
+    gtasks move TASK_ID --to backlog|main|LIST [--list ID]
+    gtasks clear [--list ID]...          delete the completed tasks (main + backlog)
     gtasks snapshot [--list ID]          everything the bar widget renders
+
+Priorities (critical, high, medium, low) live in the task's notes, as a first
+line like "!high", so they sync to every Google Tasks app. Medium is the
+default and writes no tag. The backlog is a Google list titled "Backlog",
+created the first time a task is moved or added there.
 
 Every command takes --json. With it, the result (or {"ok": false, "error",
 "code"}) is printed as one JSON object on stdout. The widget relies on that.
@@ -25,6 +32,7 @@ import hashlib
 import http.server
 import json
 import os
+import re
 import secrets
 import sys
 import tempfile
@@ -33,6 +41,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import webbrowser
+from concurrent.futures import ThreadPoolExecutor
 
 SCOPE = "https://www.googleapis.com/auth/tasks"
 AUTH_URL = "https://accounts.google.com/o/oauth2/v2/auth"
@@ -46,6 +55,16 @@ STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, 
 CLIENT_SECRET = os.path.join(CONFIG_DIR, "client_secret.json")
 TOKEN_FILE = os.path.join(STATE_DIR, "token.json")
 SELECTED_FILE = os.path.join(STATE_DIR, "selected.json")
+
+BACKLOG_TITLE = "Backlog"
+
+PRIORITIES = ("critical", "high", "medium", "low")
+DEFAULT_PRIORITY = "medium"
+PRIORITY_ALIASES = {"c": "critical", "crit": "critical", "1": "critical",
+                    "h": "high", "2": "high",
+                    "m": "medium", "med": "medium", "normal": "medium", "3": "medium",
+                    "l": "low", "4": "low"}
+PRIORITY_TAG = re.compile(r"^[ \t]*!(critical|high|medium|low)[ \t]*$", re.IGNORECASE)
 
 SETUP_HINT = (
     "Create a Desktop OAuth client in Google Cloud (Tasks API enabled), "
@@ -373,11 +392,40 @@ def tasks_raw(list_id):
             return items
 
 
-def shape_task(t, depth):
+def parse_priority(value):
+    key = str(value or "").strip().lower()
+    key = PRIORITY_ALIASES.get(key, key)
+    if key not in PRIORITIES:
+        raise GTasksError("Unknown priority %r. Use critical, high, medium or low." % value, "invalid")
+    return key
+
+
+def split_notes(notes):
+    """notes -> (priority, description). The tag is the first line, if any."""
+    notes = (notes or "").replace("\r\n", "\n")
+    first, _, rest = notes.partition("\n")
+    m = PRIORITY_TAG.match(first)
+    if not m:
+        return DEFAULT_PRIORITY, notes.strip("\n")
+    return m.group(1).lower(), rest.strip("\n")
+
+
+def join_notes(priority, description):
+    description = (description or "").strip("\n")
+    if priority == DEFAULT_PRIORITY:
+        return description
+    return "!" + priority + ("\n" + description if description else "")
+
+
+def shape_task(t, depth, list_id=""):
+    priority, description = split_notes(t.get("notes", ""))
     return {
         "id": t["id"],
+        "list": list_id,
         "title": t.get("title", "") or "",
         "notes": t.get("notes", "") or "",
+        "priority": priority,
+        "description": description,
         "due": (t.get("due") or "")[:10],
         "completed": t.get("status") == "completed",
         "completedAt": t.get("completed", "") or "",
@@ -386,7 +434,7 @@ def shape_task(t, depth):
     }
 
 
-def ordered_tasks(raw):
+def ordered_tasks(raw, list_id=""):
     """Google's order: by position, each subtask right under its parent."""
     raw = [t for t in raw if not t.get("deleted") and (t.get("title") or "").strip()]
     by_parent = {}
@@ -402,14 +450,14 @@ def ordered_tasks(raw):
     def walk(parent, depth):
         for t in by_parent.get(parent, []):
             if t.get("status") != "completed":
-                open_tasks.append(shape_task(t, depth))
+                open_tasks.append(shape_task(t, depth, list_id))
                 walk(t["id"], depth + 1)
             else:
                 # An open subtask of a completed parent still belongs in the list.
                 walk(t["id"], depth)
 
     walk("", 0)
-    done = [shape_task(t, 0) for t in raw if t.get("status") == "completed"]
+    done = [shape_task(t, 0, list_id) for t in raw if t.get("status") == "completed"]
     done.sort(key=lambda t: t["completedAt"], reverse=True)
     return open_tasks, done
 
@@ -432,19 +480,65 @@ def resolve_list(lists, wanted):
     return lists[0]
 
 
+def find_backlog(lists):
+    for l in lists:
+        if l["title"].strip().casefold() == BACKLOG_TITLE.casefold():
+            return l
+    return None
+
+
+def main_lists(lists):
+    """Every list except the backlog, which the widget shows as its own tab."""
+    backlog = find_backlog(lists)
+    rest = [l for l in lists if l is not backlog]
+    return rest or lists
+
+
+def backlog_list(lists=None):
+    backlog = find_backlog(lists if lists is not None else lists_raw())
+    if backlog:
+        return backlog
+    made = api("POST", "/users/@me/lists", {"title": BACKLOG_TITLE})
+    return {"id": made["id"], "title": made.get("title", BACKLOG_TITLE)}
+
+
+def fetch_many(list_ids):
+    """Tasks of several lists at once. The token is refreshed first, so the
+    threads don't all race to refresh it."""
+    access_token()
+    if len(list_ids) == 1:
+        return [tasks_raw(list_ids[0])]
+    with ThreadPoolExecutor(max_workers=len(list_ids)) as pool:
+        return list(pool.map(tasks_raw, list_ids))
+
+
 def cmd_snapshot(args):
     lists = lists_raw()
-    current = resolve_list(lists, args.list)
-    open_tasks, done = ordered_tasks(tasks_raw(current["id"]))
+    mains = main_lists(lists)
+    current = resolve_list(mains, args.list)
+    backlog = find_backlog(lists)
+    if backlog and backlog["id"] == current["id"]:
+        backlog = None
+    raw = fetch_many([current["id"]] + ([backlog["id"]] if backlog else []))
+    open_tasks, done = ordered_tasks(raw[0], current["id"])
     data = {
         "ok": True,
         "fetched": int(time.time()),
-        "lists": lists,
+        "lists": mains,
         "list": current,
         "open": open_tasks,
         "completed": done[: args.completed_limit],
         "completedCount": len(done),
+        "backlog": None,
     }
+    if backlog:
+        b_open, b_done = ordered_tasks(raw[1], backlog["id"])
+        data["backlog"] = {
+            "list": backlog,
+            "open": b_open,
+            "completed": b_done[: args.completed_limit],
+            "completedCount": len(b_done),
+        }
     expires = refresh_expires_at()
     if expires:
         data["refreshExpiresAt"] = expires
@@ -470,13 +564,24 @@ def cmd_lists(args):
 
 def cmd_show(args):
     data, _ = cmd_snapshot(args)
-    lines = ["# " + data["list"]["title"]]
-    for t in data["open"]:
+
+    def line(t, box):
         due = "  (due %s)" % t["due"] if t["due"] else ""
-        lines.append("%s[ ] %s%s    %s" % ("    " * t["depth"], t["title"], due, t["id"]))
-    if data["completed"] and args.all:
-        for t in data["completed"]:
-            lines.append("[x] %s    %s" % (t["title"], t["id"]))
+        mark = "" if t["priority"] == DEFAULT_PRIORITY else "!%s " % t["priority"]
+        return "%s%s %s%s%s    %s" % ("    " * t["depth"], box, mark, t["title"], due, t["id"])
+
+    sections = [(data["list"], data["open"], data["completed"])]
+    if data["backlog"]:
+        b = data["backlog"]
+        sections.append((b["list"], b["open"], b["completed"]))
+    lines = []
+    for lst, open_tasks, done in sections:
+        if lines:
+            lines.append("")
+        lines.append("# " + lst["title"])
+        lines += [line(t, "[ ]") for t in open_tasks]
+        if args.all:
+            lines += [line(t, "[x]") for t in done]
     return data, "\n".join(lines)
 
 
@@ -500,23 +605,32 @@ def cmd_add(args):
     if not title:
         raise GTasksError("A task needs a title.", "invalid")
     body = {"title": title}
-    if args.notes:
-        body["notes"] = args.notes
+    priority = parse_priority(args.priority) if args.priority else DEFAULT_PRIORITY
+    notes = join_notes(priority, args.notes)
+    if notes:
+        body["notes"] = notes
     if args.due:
         time.strptime(args.due, "%Y-%m-%d")
         body["due"] = args.due + "T00:00:00.000Z"
-    t = api("POST", "/lists/%s/tasks" % urllib.parse.quote(list_id_for(args), safe="@"), body)
-    return {"ok": True, "task": shape_task(t, 0)}, "Added: " + t.get("title", "")
+    if args.backlog:
+        target = backlog_list()
+    else:
+        target = {"id": list_id_for(args)}
+    t = api("POST", "/lists/%s/tasks" % urllib.parse.quote(target["id"], safe="@"), body)
+    data = {"ok": True, "task": shape_task(t, 0, target["id"])}
+    if args.backlog:
+        data["list"] = target
+    return data, "Added: " + t.get("title", "")
 
 
 def cmd_done(args):
     t = api("PATCH", task_path(args), {"status": "completed"})
-    return {"ok": True, "task": shape_task(t, 0)}, "Done: " + t.get("title", "")
+    return {"ok": True, "task": shape_task(t, 0, list_id_for(args))}, "Done: " + t.get("title", "")
 
 
 def cmd_undo(args):
     t = api("PATCH", task_path(args), {"status": "needsAction", "completed": None})
-    return {"ok": True, "task": shape_task(t, 0)}, "Reopened: " + t.get("title", "")
+    return {"ok": True, "task": shape_task(t, 0, list_id_for(args))}, "Reopened: " + t.get("title", "")
 
 
 def cmd_delete(args):
@@ -531,17 +645,76 @@ def cmd_edit(args):
         if not title:
             raise GTasksError("A task needs a title.", "invalid")
         body["title"] = title
-    if args.notes is not None:
-        body["notes"] = args.notes
+    if args.notes is not None or args.priority is not None:
+        # The priority tag and the description share the notes field; keep
+        # whichever half wasn't given.
+        if args.notes is None or args.priority is None:
+            current_priority, current_description = split_notes(api("GET", task_path(args)).get("notes", ""))
+        priority = parse_priority(args.priority) if args.priority is not None else current_priority
+        description = args.notes if args.notes is not None else current_description
+        body["notes"] = join_notes(priority, description)
     if args.due is not None:
         # An empty --due clears the date.
         if args.due:
             time.strptime(args.due, "%Y-%m-%d")
         body["due"] = args.due + "T00:00:00.000Z" if args.due else None
     if not body:
-        raise GTasksError("Nothing to change. Pass --title, --notes or --due.", "invalid")
+        raise GTasksError("Nothing to change. Pass --title, --notes, --priority or --due.", "invalid")
     t = api("PATCH", task_path(args), body)
-    return {"ok": True, "task": shape_task(t, 0)}, "Saved: " + t.get("title", "")
+    return {"ok": True, "task": shape_task(t, 0, list_id_for(args))}, "Saved: " + t.get("title", "")
+
+
+def cmd_move(args):
+    source = list_id_for(args)
+    if args.to_id:
+        target = {"id": args.to_id, "title": ""}
+    else:
+        lists = lists_raw()
+        wanted = args.to.strip()
+        if wanted.casefold() == "backlog":
+            target = backlog_list(lists)
+        elif wanted.casefold() == "main":
+            target = resolve_list(main_lists(lists), None)
+        else:
+            target = resolve_list(lists, wanted)
+    if target["id"] == source:
+        t = api("GET", task_path(args))
+    else:
+        t = api("POST", task_path(args) + "/move",
+                params={"destinationTasklist": target["id"]})
+    data = {"ok": True, "task": shape_task(t, 0, target["id"]), "list": target}
+    return data, "Moved to %s: %s" % (target["title"] or target["id"], t.get("title", ""))
+
+
+def cmd_clear(args):
+    """Delete every completed task. Google's own "clear" only hides them, and
+    the widget shows hidden tasks (the phone apps hide on completion)."""
+    if args.list_id:
+        ids = args.list_id
+    else:
+        lists = lists_raw()
+        if args.list:
+            ids = [resolve_list(lists, name)["id"] for name in args.list]
+        else:
+            ids = [resolve_list(main_lists(lists), None)["id"]]
+            backlog = find_backlog(lists)
+            if backlog and backlog["id"] not in ids:
+                ids.append(backlog["id"])
+    targets = []
+    for list_id, raw in zip(ids, fetch_many(ids)):
+        targets += [(list_id, t["id"]) for t in raw
+                    if t.get("status") == "completed" and not t.get("deleted")]
+
+    def delete(target):
+        list_id, task_id = target
+        api("DELETE", "/lists/%s/tasks/%s" % (urllib.parse.quote(list_id, safe="@"),
+                                              urllib.parse.quote(task_id)))
+
+    if targets:
+        with ThreadPoolExecutor(max_workers=min(4, len(targets))) as pool:
+            list(pool.map(delete, targets))
+    n = len(targets)
+    return {"ok": True, "deleted": n}, "Deleted %d completed task%s." % (n, "" if n == 1 else "s")
 
 
 # ------------------------------------------------------------------- cli
@@ -575,7 +748,9 @@ def main():
     s.add_argument("title", nargs="+")
     s.add_argument("--list", help="list id or title")
     s.add_argument("--list-id", help=argparse.SUPPRESS)
+    s.add_argument("--backlog", action="store_true", help="add to the Backlog list (created if missing)")
     s.add_argument("--notes")
+    s.add_argument("--priority", help="critical, high, medium (default) or low")
     s.add_argument("--due", help="YYYY-MM-DD")
     s.set_defaults(fn=cmd_add)
 
@@ -588,14 +763,28 @@ def main():
         s.add_argument("--list-id", help=argparse.SUPPRESS)
         s.set_defaults(fn=fn)
 
-    s = sub.add_parser("edit", help="change a task's title, notes or due date")
+    s = sub.add_parser("edit", help="change a task's title, notes, priority or due date")
     s.add_argument("task_id")
     s.add_argument("--title")
-    s.add_argument("--notes", help='new notes ("" clears them)')
+    s.add_argument("--notes", help='new notes ("" clears them; the priority is kept)')
+    s.add_argument("--priority", help="critical, high, medium or low")
     s.add_argument("--due", help='YYYY-MM-DD ("" clears it)')
     s.add_argument("--list", help="list id or title")
     s.add_argument("--list-id", help=argparse.SUPPRESS)
     s.set_defaults(fn=cmd_edit)
+
+    s = sub.add_parser("move", help="move a task to the backlog, back to the main list, or to another list")
+    s.add_argument("task_id")
+    s.add_argument("--to", default="backlog", help='"backlog", "main", or a list id or title')
+    s.add_argument("--to-id", help=argparse.SUPPRESS)
+    s.add_argument("--list", help="the list the task is in now (id or title)")
+    s.add_argument("--list-id", help=argparse.SUPPRESS)
+    s.set_defaults(fn=cmd_move)
+
+    s = sub.add_parser("clear", help="delete the completed tasks of the main list and the backlog")
+    s.add_argument("--list", action="append", help="only this list (id or title); repeatable")
+    s.add_argument("--list-id", action="append", help=argparse.SUPPRESS)
+    s.set_defaults(fn=cmd_clear)
 
     args = p.parse_args()
     try:

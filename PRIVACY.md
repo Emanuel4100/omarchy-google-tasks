@@ -1,6 +1,6 @@
 # Privacy policy: Google Tasks for Omarchy
 
-Last updated: 2026-10-16
+Last updated: 2026-12-11
 
 Google Tasks for Omarchy (the `emanuel.gtasks` plugin and its `gtasks` command)
 is open-source software that runs entirely on your own computer. There is no
@@ -10,15 +10,17 @@ client that they created themselves in their own Google Cloud project.
 ## What it accesses
 
 With your permission (the Google scope `https://www.googleapis.com/auth/tasks`),
-it reads your task lists and tasks, and creates, completes, reopens, and
-deletes tasks when you ask it to. It refreshes your tasks every few minutes
-so that the bar stays up to date.
+it reads your task lists and tasks, and creates, edits, completes, reopens,
+moves, and deletes tasks when you ask it to. The first time you add a task to
+the backlog or park one there, it creates a task list named "Backlog". It
+refreshes your tasks every few minutes so that the bar stays up to date.
 
 ## Where your data goes
 
 - It connects only to Google: `accounts.google.com` and `oauth2.googleapis.com`
   to sign in, and `tasks.googleapis.com` for your tasks.
-- Your tasks are shown on your screen and are not written to disk.
+- Your tasks are shown on your screen and are not written to disk. The panel
+  remembers which tab was open in `~/.local/state/gtasks/panel.json`.
 - Your sign-in token is stored on your computer in
   `~/.local/state/gtasks/token.json`, readable only by your user account.
   Your OAuth client file is stored in `~/.config/gtasks/`.
